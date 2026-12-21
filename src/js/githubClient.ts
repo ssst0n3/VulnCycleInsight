@@ -98,7 +98,10 @@ export async function saveToGist(
 export async function readFromGist(params: GistReadParams): Promise<GithubResult<string>> {
   const { token, gistId, filename, fetcher = fetch } = params;
   try {
-    const res = await fetcher(`${API_BASE}/gists/${gistId}`, { headers: headers(token) });
+    const res = await fetcher(`${API_BASE}/gists/${gistId}`, {
+      headers: headers(token),
+      cache: 'no-store',
+    });
     const json = await res.json().catch(() => ({}));
     if (!res.ok) {
       return { ok: false, status: res.status, error: formatGithubError(res.status, json) };
@@ -118,25 +121,38 @@ export async function readFromGist(params: GistReadParams): Promise<GithubResult
 
 export async function saveToRepo(params: RepoSaveParams): Promise<GithubResult<{ sha: string }>> {
   const { token, owner, repo, branch, path, message, content, fetcher = fetch } = params;
-  const contentUrl = `${API_BASE}/repos/${owner}/${repo}/contents/${encodeURIComponentPath(path)}?ref=${encodeURIComponent(
-    branch
-  )}`;
+  const contentUrl = `${API_BASE}/repos/${owner}/${repo}/contents/${encodeURIComponentPath(path)}`;
 
   const shaResult = await getRepoFileSha({ token, owner, repo, branch, path, fetcher });
   if (!shaResult.ok) {
     return { ok: false, status: shaResult.status, error: shaResult.error };
   }
 
-  const body = JSON.stringify({
-    message,
-    content: encodeContent(content),
-    branch,
-    sha: shaResult.data ?? undefined,
-  });
-
-  try {
+  const putWithSha = async (sha: string | null) => {
+    const body = JSON.stringify({
+      message,
+      content: encodeContent(content),
+      branch,
+      sha: sha ?? undefined,
+    });
     const res = await fetcher(contentUrl, { method: 'PUT', headers: headers(token), body });
     const json = await res.json().catch(() => ({}));
+    return { res, json };
+  };
+
+  try {
+    let currentSha = shaResult.data ?? null;
+    let { res, json } = await putWithSha(currentSha);
+
+    // 409 冲突（GET 与 PUT 之间远端发生更新或副本短暂延迟）：重新拉取最新 sha 后重试一次
+    if (res.status === 409) {
+      const retryShaResult = await getRepoFileSha({ token, owner, repo, branch, path, fetcher });
+      if (retryShaResult.ok && retryShaResult.data !== currentSha) {
+        currentSha = retryShaResult.data ?? null;
+        ({ res, json } = await putWithSha(currentSha));
+      }
+    }
+
     if (!res.ok) {
       return { ok: false, status: res.status, error: formatGithubError(res.status, json) };
     }
@@ -150,7 +166,7 @@ export async function readFromRepo(params: RepoReadParams): Promise<GithubResult
   const { token, owner, repo, branch, path, fetcher = fetch } = params;
   const url = `${API_BASE}/repos/${owner}/${repo}/contents/${encodeURIComponentPath(path)}?ref=${encodeURIComponent(branch)}`;
   try {
-    const res = await fetcher(url, { headers: headers(token) });
+    const res = await fetcher(url, { headers: headers(token), cache: 'no-store' });
     const json = await res.json().catch(() => ({}));
     if (!res.ok) {
       return { ok: false, status: res.status, error: formatGithubError(res.status, json) };
@@ -172,7 +188,7 @@ async function getRepoFileSha(
   const { token, owner, repo, branch, path, fetcher = fetch } = params;
   const url = `${API_BASE}/repos/${owner}/${repo}/contents/${encodeURIComponentPath(path)}?ref=${encodeURIComponent(branch)}`;
   try {
-    const res = await fetcher(url, { headers: headers(token) });
+    const res = await fetcher(url, { headers: headers(token), cache: 'no-store' });
     if (res.status === 404) {
       return { ok: true, data: null, status: 404 };
     }
@@ -197,6 +213,7 @@ const decodeBase64 = (value: string): string => {
 
 const encodeURIComponentPath = (path: string): string => {
   return path
+    .replace(/^\/+/, '')
     .split('/')
     .map(seg => encodeURIComponent(seg))
     .join('/');
